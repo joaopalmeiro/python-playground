@@ -42,19 +42,21 @@ def log_retry(retry_state: RetryCallState) -> None:
 async def get_soup(client: httpx2.AsyncClient, url: str) -> BeautifulSoup:
     response = await client.get(url)
     response.raise_for_status()
+
     return BeautifulSoup(response.text, "html.parser")
 
 
 def get_stats(guide: BeautifulSoup) -> dict[str, str]:
     names = guide.select(".overview-info .typo-bottom")
     values = guide.select(".overview-info .typo-top")
+
     return {
         name.get_text(strip=True).removesuffix("s"): value.get_text(strip=True)
         for name, value in zip(names, values, strict=True)
     }
 
 
-async def scrape(writer: csv.DictWriter[str]) -> None:
+async def scrape(writer: csv.DictWriter[str], done_links: set[str]) -> None:
     limiter = AiolimiterAsyncLimiter.create(Rate.create(magnitude=1, duration=SECONDS_PER_REQUEST))
     transport = AsyncRateLimitedTransport.create(limiter=limiter)
 
@@ -66,20 +68,21 @@ async def scrape(writer: csv.DictWriter[str]) -> None:
             logger.info("Page {}", page)
 
             titles = [card.select("h3")[0].get_text(strip=True) for card in cards]
+            links = [f"{BASE_URL}{card['href']}" for card in cards]
             guides = [
-                (title, str(card["href"]))
-                for title, card in zip(titles, cards, strict=True)
-                if "Trophy Guide" in title and "DLC" not in title
+                (title, link)
+                for title, link in zip(titles, links, strict=True)
+                if "Trophy Guide" in title and "DLC" not in title and link not in done_links
             ]
 
-            soups = await asyncio.gather(*(get_soup(client, href) for _, href in guides))
+            soups = await asyncio.gather(*(get_soup(client, link) for _, link in guides))
 
-            for (title, href), soup in zip(guides, soups, strict=True):
+            for (title, link), soup in zip(guides, soups, strict=True):
                 stats = get_stats(soup)
                 writer.writerow(
                     {
                         "title": title,
-                        "link": f"{BASE_URL}{href}",
+                        "link": link,
                         "difficulty": stats.get("Difficulty", "").split("/")[0],
                         "hours": stats.get("Hour", ""),
                     }
@@ -88,11 +91,23 @@ async def scrape(writer: csv.DictWriter[str]) -> None:
             page += 1
 
 
+def read_done_links() -> set[str]:
+    if not OUTPUT_FILE.exists():
+        return set()
+
+    with OUTPUT_FILE.open(newline="", encoding="utf-8") as f:
+        return {row["link"] for row in csv.DictReader(f)}
+
+
 def main() -> None:
-    with OUTPUT_FILE.open("w", newline="", encoding="utf-8") as f:
+    done_links = read_done_links()
+    logger.info("Skipping {} guides already in {}", len(done_links), OUTPUT_FILE)
+
+    with OUTPUT_FILE.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["title", "link", "difficulty", "hours"])
-        writer.writeheader()
-        asyncio.run(scrape(writer))
+        if f.tell() == 0:
+            writer.writeheader()
+        asyncio.run(scrape(writer, done_links))
 
 
 if __name__ == "__main__":
